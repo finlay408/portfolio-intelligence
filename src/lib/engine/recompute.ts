@@ -8,7 +8,7 @@
  * command line; an export upload calls it in-process so the figures on screen
  * move the moment the ledger does.
  */
-import { asc, eq, gte, sql } from 'drizzle-orm';
+import { asc, eq, gte, lt, sql } from 'drizzle-orm';
 import { db } from '@/db';
 import { accounts, portfolioDaily, pricesDaily } from '@/db/schema';
 import { toNumericString } from '../decimal';
@@ -45,6 +45,15 @@ async function portfolioCalendar(from: IsoDate): Promise<IsoDate[]> {
   return rows.map((r) => r.d);
 }
 
+/** The last trading day strictly before `date`, or null at the start of history. */
+async function previousTradingDay(date: IsoDate): Promise<IsoDate | null> {
+  const [row] = await db
+    .select({ d: sql<IsoDate | null>`max(${pricesDaily.priceDate})::text` })
+    .from(pricesDaily)
+    .where(lt(pricesDaily.priceDate, date));
+  return row?.d ?? null;
+}
+
 export interface RecomputeOptions {
   /** 'inception' or an ISO date. */
   from?: IsoDate | 'inception';
@@ -69,7 +78,13 @@ export async function recomputeSnapshots(options: RecomputeOptions = {}): Promis
   let rowsWritten = 0;
 
   const earliest = (await inceptionDate()) ?? to;
-  const calendar = await portfolioCalendar(fromOption === 'inception' ? earliest : fromOption);
+  // A partial rebuild starts one trading day early and does not write that
+  // day. A daily return needs yesterday's value; without it the first rebuilt
+  // day had no return at all, and every upload left a hole in the TWR chain
+  // at its own start date.
+  const lead =
+    fromOption === 'inception' ? null : await previousTradingDay(fromOption);
+  const calendar = await portfolioCalendar(lead ?? (fromOption === 'inception' ? earliest : fromOption));
 
   for (const account of accountRows) {
     const inception = await inceptionDate(account.id);
@@ -79,10 +94,16 @@ export async function recomputeSnapshots(options: RecomputeOptions = {}): Promis
     }
     // A date before the account existed is just inception.
     const from = fromOption === 'inception' || fromOption < inception ? inception : fromOption;
+    // The series begins at the lead-in day when there is one inside the
+    // account's life; only rows from `from` onwards are written.
+    const seriesFrom = lead && lead >= inception && lead < from ? lead : from;
 
     const ledger = await loadLedger({ accountId: account.id });
     const heldIds = [...new Set(ledger.trades.map((t) => t.instrumentId))];
-    const [prices, fx] = await Promise.all([loadPrices(heldIds, from, to), loadFx(from, to)]);
+    const [prices, fx] = await Promise.all([
+      loadPrices(heldIds, seriesFrom, to),
+      loadFx(seriesFrom, to),
+    ]);
 
     const series = buildSeries({
       trades: ledger.trades,
@@ -92,7 +113,7 @@ export async function recomputeSnapshots(options: RecomputeOptions = {}): Promis
       prices,
       fx,
       accountId: account.id,
-      from,
+      from: seriesFrom,
       to,
       tradingDays: calendar,
     });
@@ -100,7 +121,7 @@ export async function recomputeSnapshots(options: RecomputeOptions = {}): Promis
     const twr = dailyTwrSeries(series.dailyPoints);
     const twrByDate = new Map(twr.map((p) => [p.date, p.dailyReturn]));
 
-    const rows = series.snapshots.map((s) => ({
+    const rows = series.snapshots.filter((s) => s.date >= from).map((s) => ({
       accountId: account.id,
       snapDate: s.date,
       marketValueGbp: toNumericString(s.marketValueGbp),

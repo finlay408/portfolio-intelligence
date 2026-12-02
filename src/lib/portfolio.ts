@@ -266,13 +266,17 @@ export async function getOverview(accountId?: number): Promise<OverviewData> {
     },
     valueSeries: (() => {
       let deposits = ZERO;
-      return merged.map((m) => {
+      return merged.flatMap((m) => {
         deposits = deposits.plus(m.netFlowGbp);
-        return {
-          date: m.date,
-          valueGbp: m.marketValueGbp.toNumber(),
-          netDepositsGbp: deposits.toNumber(),
-        };
+        // An unvalued day is left off the chart rather than drawn as a dip.
+        if (!m.marketValueGbp) return [];
+        return [
+          {
+            date: m.date,
+            valueGbp: m.marketValueGbp.toNumber(),
+            netDepositsGbp: deposits.toNumber(),
+          },
+        ];
       });
     })(),
     mwr,
@@ -389,6 +393,15 @@ function toHoldingRow(
  *
  * So each account is forward-filled: an account with no row on a date still
  * holds whatever it held the day before.
+ *
+ * A day the recompute could not fully value comes back as null, never as the
+ * partial total stored with it. The cached row keeps what WAS valued, so its
+ * market value understates the portfolio by whatever was missing — on 30
+ * November 2026 every dollar holding, which read as a −15% day. The recompute
+ * marks such a day by storing a null return after a funded day (the only other
+ * null is an account's first funded day, whose previous value is zero), and
+ * that mark is honoured here. A gap also nulls the day after it, which loses
+ * one real return; that is the safe direction to be wrong in.
  */
 function mergeSnapshots(
   rows: Array<{
@@ -403,27 +416,33 @@ function mergeSnapshots(
   const dates = [...new Set(rows.map((r) => r.snapDate))].sort();
   const accountIds = [...new Set(rows.map((r) => r.accountId))];
 
-  const byAccountDate = new Map<string, { value: Decimal; flow: Decimal }>();
+  const byAccountDate = new Map<string, { value: Decimal; flow: Decimal; gap: boolean }>();
+  const previousValue = new Map<number, Decimal>();
   for (const r of rows) {
+    const value = dec(r.marketValueGbp).plus(dec(r.cashGbp));
+    const before = previousValue.get(r.accountId);
     byAccountDate.set(`${r.accountId}:${r.snapDate}`, {
-      value: dec(r.marketValueGbp).plus(dec(r.cashGbp)),
+      value,
       flow: dec(r.netFlowGbp),
+      gap: r.twrDaily === null && before !== undefined && !before.isZero(),
     });
+    previousValue.set(r.accountId, value);
   }
 
   const lastKnown = new Map<number, Decimal>();
   return dates.map((date) => {
-    let marketValueGbp = ZERO;
+    let marketValueGbp: Decimal | null = ZERO;
     let netFlowGbp = ZERO;
     for (const accountId of accountIds) {
       const row = byAccountDate.get(`${accountId}:${date}`);
       if (row) {
         lastKnown.set(accountId, row.value);
         netFlowGbp = netFlowGbp.plus(row.flow);
+        if (row.gap) marketValueGbp = null;
       }
       // An account that has not started yet contributes nothing; one that is
       // simply closed for the day contributes what it held yesterday.
-      marketValueGbp = marketValueGbp.plus(lastKnown.get(accountId) ?? ZERO);
+      if (marketValueGbp) marketValueGbp = marketValueGbp.plus(lastKnown.get(accountId) ?? ZERO);
     }
     return { date, marketValueGbp, netFlowGbp };
   });

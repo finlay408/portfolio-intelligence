@@ -171,7 +171,15 @@ export async function loadLedger(options: { accountId?: number } = {}): Promise<
   };
 }
 
-/** Price history for a set of instruments, ready for `MapPriceLookup`. */
+/**
+ * Price history for a set of instruments, ready for `MapPriceLookup`.
+ *
+ * The window starts at each instrument's last close ON OR BEFORE `from`, not
+ * at `from` itself. `priceOn` carries the latest close forward, and it can only
+ * do that if the close it should carry is in the series. Cutting the window at
+ * `from` made a recompute that starts mid-history value a line differently from
+ * one that starts at inception whenever its last close predated `from`.
+ */
 export async function loadPrices(
   instrumentIds: number[],
   from: IsoDate,
@@ -188,7 +196,14 @@ export async function loadPrices(
     .where(
       and(
         inArray(pricesDaily.instrumentId, instrumentIds),
-        gte(pricesDaily.priceDate, from),
+        gte(
+          pricesDaily.priceDate,
+          sql`coalesce((
+            select max(anchor.price_date) from prices_daily anchor
+            where anchor.instrument_id = ${pricesDaily.instrumentId}
+              and anchor.price_date <= ${from}::date
+          ), ${from}::date)`,
+        ),
         lte(pricesDaily.priceDate, to),
       ),
     )
@@ -250,11 +265,33 @@ export async function loadLatestPrices(
   return new MapPriceLookup(series);
 }
 
+/**
+ * FX history, ready for `MapFxLookup`.
+ *
+ * Like `loadPrices`, each pair's window starts at its last rate on or before
+ * `from`, so the lookup can carry that rate forward. This matters more for FX
+ * than for prices: FRED publishes `DEXUSUK` about a week late, so the newest
+ * stored USD rate routinely predates the start of a short recompute. Without
+ * the anchor every dollar holding came back unvalued and dropped out of the
+ * total, which on 30 November 2026 showed as a −15% day that never happened.
+ */
 export async function loadFx(from: IsoDate, to: IsoDate): Promise<MapFxLookup> {
   const rows = await db
     .select()
     .from(fxRatesDaily)
-    .where(and(gte(fxRatesDaily.rateDate, from), lte(fxRatesDaily.rateDate, to)))
+    .where(
+      and(
+        gte(
+          fxRatesDaily.rateDate,
+          sql`coalesce((
+            select max(anchor.rate_date) from fx_rates_daily anchor
+            where anchor.pair = ${fxRatesDaily.pair}
+              and anchor.rate_date <= ${from}::date
+          ), ${from}::date)`,
+        ),
+        lte(fxRatesDaily.rateDate, to),
+      ),
+    )
     .orderBy(asc(fxRatesDaily.pair), asc(fxRatesDaily.rateDate));
 
   const series = new Map<string, Array<[IsoDate, Decimal]>>();

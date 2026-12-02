@@ -7,6 +7,7 @@
  * mode that loses trust, and a fallback that nobody can see is the same thing
  * with extra steps.
  */
+import { addDays, daysBetween } from '../dates';
 import type { EngineInstrument, IsoDate } from '../types';
 import { alpacaProvider } from './alpaca';
 import { alphaVantageProvider } from './alphavantage';
@@ -199,16 +200,60 @@ export async function getEarnings(
 const FX_DAILY_CHAIN: FxProvider[] = [fredFx, exchangerateFx, yahooFx];
 const FX_LIVE_CHAIN: FxProvider[] = [exchangerateFx, yahooFx];
 
+/**
+ * How far behind `to` a daily FX series may end before its tail is filled from
+ * the next provider. Four calendar days covers a weekend plus a bank holiday.
+ * FRED publishes `DEXUSUK` about a week late, so on most nights it is the
+ * primary that comes back complete but stale.
+ */
+const FX_TAIL_TOLERANCE_DAYS = 4;
+
+/**
+ * Fill the days after a stale primary series ends from the providers below it.
+ * The primary's rows are never replaced, only extended, and a failure here
+ * leaves the series as the primary returned it.
+ */
+async function topUpFxTail(
+  pair: string,
+  rates: FxRate[],
+  to: IsoDate,
+  fallbacks: FxProvider[],
+): Promise<FxRate[]> {
+  const last = rates.reduce((m, r) => (r.date > m ? r.date : m), rates[0]!.date);
+  if (daysBetween(last, to) <= FX_TAIL_TOLERANCE_DAYS) return rates;
+  for (const provider of fallbacks) {
+    try {
+      const tail = (await provider.getDailyRates(pair, addDays(last, 1), to)).filter(
+        (r) => r.date > last,
+      );
+      if (tail.length === 0) continue;
+      await record({
+        provider: FX_DAILY_CHAIN[0]!.name,
+        capability: 'fx',
+        instrumentId: null,
+        status: 'degraded',
+        detail: `${pair} ended ${last}; ${tail.length} later days filled from ${provider.name}`,
+        servedBy: provider.name,
+      });
+      return [...rates, ...tail];
+    } catch {
+      // Try the next one; the stale primary series is still usable as it is.
+    }
+  }
+  return rates;
+}
+
 export async function getFxHistory(
   pair: string,
   from: IsoDate,
   to: IsoDate,
 ): Promise<ResolveResult<FxRate[]>> {
   const failures: string[] = [];
-  for (const provider of FX_DAILY_CHAIN) {
+  for (const [index, provider] of FX_DAILY_CHAIN.entries()) {
     try {
-      const value = await provider.getDailyRates(pair, from, to);
-      if (value.length === 0) throw new Error('empty series');
+      const primary = await provider.getDailyRates(pair, from, to);
+      if (primary.length === 0) throw new Error('empty series');
+      const value = await topUpFxTail(pair, primary, to, FX_DAILY_CHAIN.slice(index + 1));
       const degraded = failures.length > 0;
       await record({
         provider: FX_DAILY_CHAIN[0]!.name,
