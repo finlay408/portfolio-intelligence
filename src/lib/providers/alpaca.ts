@@ -41,7 +41,8 @@ interface BarsResponse {
 
 export const alpacaProvider: PriceProvider = {
   name: 'alpaca',
-  supports: (inst) => Boolean(inst.alpacaSymbol),
+  // Without keys it is not a provider that failed, it is one that is not there.
+  supports: (inst) => Boolean(inst.alpacaSymbol && process.env.ALPACA_KEY_ID && process.env.ALPACA_SECRET_KEY),
   delaySeconds: 0,
   capabilities: ['quote', 'bars', 'options'],
 

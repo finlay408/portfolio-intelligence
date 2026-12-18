@@ -7,7 +7,7 @@
  */
 import { clsx } from 'clsx';
 import Link from 'next/link';
-import { delayLabel } from '@/lib/format';
+import { LATE_QUOTE_SECONDS, delayLabel } from '@/lib/format';
 import type { ReactNode } from 'react';
 
 export function cn(...parts: Array<string | false | null | undefined>): string {
@@ -151,8 +151,8 @@ export function Badge({
 }
 
 /**
- * Freshness badge. Rendered next to every quote, always. `delaySeconds` comes
- * straight from the provider row — the UI never guesses it.
+ * Freshness badge. Rendered next to every quote, always. `delaySeconds` is
+ * the age of the price itself, so a feed that has stopped refreshing shows it.
  *
  * `kind` matters as much as the number. A stored end-of-day close taken this
  * morning is zero seconds "delayed" and is still not a live price; badging it
@@ -168,8 +168,17 @@ export function FreshnessBadge({
   delaySeconds: number | null;
   provider?: string | null;
   asOf?: string | null;
-  kind?: 'quote' | 'close';
+  /** `latest-close`: the market is shut and this is its final price. `close`: a stored daily bar. */
+  kind?: 'quote' | 'close' | 'latest-close';
 }) {
+  if (kind === 'latest-close') {
+    return (
+      <Badge tone="neutral" title={[provider && `via ${provider}`, asOf && `as of ${asOf}`].filter(Boolean).join(' · ')}>
+        <span className="h-1 w-1 rounded-full bg-muted" />
+        Close
+      </Badge>
+    );
+  }
   if (kind === 'close') {
     // Anything older than a couple of sessions is amber: the close is real, but
     // the price on screen is not today's.
@@ -194,9 +203,9 @@ export function FreshnessBadge({
   }
 
   const live = delaySeconds !== null && delaySeconds <= 5;
-  // A quote more than a day old is not "delayed", it is stale, and it gets the
-  // amber treatment so it cannot be mistaken for a working feed.
-  const stale = delaySeconds === null || delaySeconds > 86_400;
+  // Older than any free feed's own delay means it is not being refreshed, and it
+  // gets the amber treatment so it cannot be mistaken for a working feed.
+  const stale = delaySeconds === null || delaySeconds > LATE_QUOTE_SECONDS;
   const tone = live ? 'up' : stale ? 'warn' : 'neutral';
 
   return (

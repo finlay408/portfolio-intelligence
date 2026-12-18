@@ -122,7 +122,8 @@ interface CacheEntry<T> {
  */
 export const TTL_MS = {
   quoteRealtime: 15_000,
-  quoteDelayed: 60_000,
+  // Under the app's 60s refresh, or every other refresh would hit the cache.
+  quoteDelayed: 45_000,
   dailyBar: 12 * 3_600_000,
   fxDaily: 6 * 3_600_000,
   fundamentals: 24 * 3_600_000,

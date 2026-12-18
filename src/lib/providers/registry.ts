@@ -136,18 +136,23 @@ export async function getQuotes(insts: EngineInstrument[]): Promise<Quote[]> {
     if (cached) {
       out.push(...cached);
     } else {
-      const res = await tryChain(US_QUOTE, 'quote', null, (p) => p.getQuote(us));
+      const res = await tryChain(
+        US_QUOTE.filter((p) => us.some((i) => p.supports(i))),
+        'quote',
+        null,
+        (p) => p.getQuote(us),
+      );
       cache.set(key, res.value, res.servedBy === 'alpaca' ? TTL_MS.quoteRealtime : TTL_MS.quoteDelayed);
       out.push(...res.value);
     }
   }
 
-  for (const inst of rest) {
+  const fetchOne = async (inst: EngineInstrument) => {
     const key = `quote:${inst.id}`;
     const cached = cache.get<Quote[]>(key);
     if (cached) {
       out.push(...cached);
-      continue;
+      return;
     }
     try {
       const res = await tryChain(quoteChainFor(inst), 'quote', inst.id, (p) => p.getQuote([inst]));
@@ -158,7 +163,8 @@ export async function getQuotes(insts: EngineInstrument[]): Promise<Quote[]> {
       // failure is already in data_health and the position falls back to its
       // last daily close.
     }
-  }
+  };
+  await Promise.all(rest.map(fetchOne));
 
   return out;
 }
@@ -198,7 +204,8 @@ export async function getEarnings(
 // Yahoo last but never absent: it is the only keyless daily FX source, and
 // without any FX series a GBP portfolio holding USD assets is unvaluable.
 const FX_DAILY_CHAIN: FxProvider[] = [fredFx, exchangerateFx, yahooFx];
-const FX_LIVE_CHAIN: FxProvider[] = [exchangerateFx, yahooFx];
+// Yahoo first here: exchangerate.host no longer answers without a paid key.
+const FX_LIVE_CHAIN: FxProvider[] = [yahooFx, exchangerateFx];
 
 /**
  * How far behind `to` a daily FX series may end before its tail is filled from

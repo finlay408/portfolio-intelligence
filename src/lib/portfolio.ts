@@ -34,6 +34,7 @@ import {
 } from '@/db/schema';
 import { Decimal, ONE, ZERO, dec, divOrZero } from './decimal';
 import { addDays, daysBetween, eachDay, monthKey, quarterKey, todayIso, yearKey } from './dates';
+import { isLatestClose, isMarketOpen } from './market-hours';
 import type { LevelPoint } from './engine/windows';
 import {
   attribute,
@@ -48,17 +49,21 @@ import { computePositions } from './engine/positions';
 import { cashOn, toAttributionDays, type DailySnapshot } from './engine/snapshots';
 import { chainLink, dailyTwrSeries, maxDrawdown, type TwrPoint } from './engine/twr';
 import { portfolioMwr } from './engine/xirr';
+import { quotedInstrumentIds } from './quotes';
 import { decompose, type FxLookup, type PriceLookup } from './engine/valuation';
 import type { EngineInstrument, IsoDate, Position, ReturnDecomposition } from './types';
 
 export interface QuoteInfo {
   price: Decimal;
   changePct: Decimal | null;
+  /** Age of the price in seconds, measured from its own timestamp. */
   delaySeconds: number | null;
   provider: string | null;
   asOf: string | null;
   /** True when the price came from a stored daily close, not a live quote. */
   isStale: boolean;
+  /** The latest session's closing price, with the market now shut. Current, not late. */
+  atClose: boolean;
 }
 
 export interface HoldingRow {
@@ -309,8 +314,11 @@ function toHoldingRow(
   const inst = ledger.instrumentById.get(position.instrumentId);
   if (!inst) return null;
 
-  const live = quotes.get(position.instrumentId);
   const daily = prices.priceOn(position.instrumentId, asOf);
+  const stored = quotes.get(position.instrumentId);
+  // A quote left over from before the last daily close is the older of the two.
+  const live =
+    stored && daily && stored.asOf.toISOString().slice(0, 10) < daily.date ? undefined : stored;
   const previous = daily ? prices.priceOn(position.instrumentId, addDays(daily.date, -1)) : null;
 
   // Prefer a live quote; fall back to the last stored close, and say which.
@@ -318,10 +326,13 @@ function toHoldingRow(
     ? {
         price: dec(live.price),
         changePct: live.changePct === null ? null : dec(live.changePct).div(100),
-        delaySeconds: live.delaySeconds,
+        // The real age, not the provider's nominal delay: a quote nobody has
+        // refreshed for four hours is four hours old, whatever its feed promises.
+        delaySeconds: Math.max(0, Math.round((Date.now() - live.asOf.getTime()) / 1000)),
         provider: live.provider,
         asOf: live.asOf.toISOString(),
         isStale: false,
+        atClose: !isMarketOpen(inst.exchangeMic) && isLatestClose(inst.exchangeMic, live.asOf),
       }
     : daily
       ? {
@@ -336,6 +347,7 @@ function toHoldingRow(
           provider: 'daily close',
           asOf: daily.date,
           isStale: true,
+          atClose: false,
         }
       : null;
 
@@ -347,12 +359,16 @@ function toHoldingRow(
   const marketValueGbp = valuable ? quote!.price.times(position.quantity).times(fxToGbp) : ZERO;
   const unrealisedGbp = marketValueGbp.minus(position.costBasisGbp);
 
-  const dayChangeGbp =
-    quote?.changePct && !quote.changePct.isZero()
-      ? marketValueGbp.minus(marketValueGbp.div(ONE.plus(quote.changePct)))
-      : quote
-        ? ZERO
-        : null;
+  // Today's move in pounds is the price move and the currency move together.
+  const dayChangeGbp = quote
+    ? marketValueGbp.minus(
+        marketValueGbp.div(
+          ONE.plus(quote.changePct ?? ZERO).times(
+            fxDayRatio(fx, inst.quoteCurrency, (quote.asOf ?? asOf).slice(0, 10)),
+          ),
+        ),
+      )
+    : null;
 
   return {
     position,
@@ -380,6 +396,14 @@ function toHoldingRow(
         ? 'no price history'
         : `no ${inst.quoteCurrency}/GBP rate`,
   };
+}
+
+/** How far a currency moved against the pound on the day of a quote; 1 when unknown. */
+function fxDayRatio(fx: FxLookup, currency: string, date: IsoDate): Decimal {
+  if (currency === 'GBP') return ONE;
+  const now = fx.rateOn(currency, 'GBP', date);
+  const before = fx.rateOn(currency, 'GBP', addDays(date, -1));
+  return now && before && !before.isZero() ? now.div(before) : ONE;
 }
 
 /**
@@ -489,6 +513,8 @@ export interface MarketContext {
     /** Key into `levels` for the local-currency series, or null for a GBP benchmark. */
     localLabel: string | null;
     levels: Record<string, LevelPoint[]>;
+    /** The latest session's move in pounds, from the live quote when it is newer than the bars. */
+    dayChangeGbp: number | null;
   } | null;
   /** Daily GBP risk-free rate by calendar date, carried forward. Empty until FRED is loaded. */
   riskFreeDaily: Map<IsoDate, number>;
@@ -523,6 +549,19 @@ export async function getMarketContext(code = 'SPX'): Promise<MarketContext> {
     .orderBy(asc(pricesDaily.priceDate));
   if (rows.length === 0) return { benchmark: null, ...riskFree };
 
+  const [quote] = await db.select().from(quotesLive).where(eq(quotesLive.instrumentId, proxy.id)).limit(1);
+  const quoteDate = quote?.asOf.toISOString().slice(0, 10);
+  const lastMove = (levels: LevelPoint[]) =>
+    levels.length >= 2 ? levels.at(-1)!.level / levels.at(-2)!.level - 1 : null;
+  const dayChange = (levels: LevelPoint[], lookup: FxLookup | null) => {
+    // Without a quote the bars may end a session ago, and yesterday's move shown
+    // beside today's is worse than none.
+    if (!quote || !quoteDate || quote.changePct === null) return null;
+    if (quoteDate < rows.at(-1)!.date) return lastMove(levels);
+    const ratio = lookup ? fxDayRatio(lookup, proxy.quoteCurrency, quoteDate).toNumber() : 1;
+    return (1 + Number(quote.changePct) / 100) * ratio - 1;
+  };
+
   const local: LevelPoint[] = rows.map((r) => ({ date: r.date, level: Number(r.close) }));
   const gbpLabel = `${bench.name} (GBP)`;
 
@@ -536,6 +575,7 @@ export async function getMarketContext(code = 'SPX'): Promise<MarketContext> {
         gbpLabel,
         localLabel: null,
         levels: { [gbpLabel]: local },
+        dayChangeGbp: dayChange(local, null),
       },
       ...riskFree,
     };
@@ -558,6 +598,7 @@ export async function getMarketContext(code = 'SPX'): Promise<MarketContext> {
       gbpLabel,
       localLabel,
       levels: { [gbpLabel]: gbp, [localLabel]: local },
+      dayChangeGbp: dayChange(gbp, fx),
     },
     ...riskFree,
   };
@@ -586,6 +627,7 @@ async function loadRiskFree(): Promise<Pick<MarketContext, 'riskFreeDaily' | 'ri
 /* ---------------- Operational views ---------------- */
 
 export async function getDataHealth(hours = 48) {
+  const quotedIds = await quotedInstrumentIds();
   const since = new Date(Date.now() - hours * 3_600_000);
   const [events, jobs, staleQuotes] = await Promise.all([
     db
@@ -599,12 +641,13 @@ export async function getDataHealth(hours = 48) {
       .select({
         instrumentId: quotesLive.instrumentId,
         symbol: instruments.symbol,
+        exchangeMic: instruments.exchangeMic,
         asOf: quotesLive.asOf,
-        delaySeconds: quotesLive.delaySeconds,
         provider: quotesLive.provider,
       })
       .from(quotesLive)
       .innerJoin(instruments, eq(instruments.id, quotesLive.instrumentId))
+      .where(inArray(quotesLive.instrumentId, quotedIds))
       .orderBy(quotesLive.asOf),
   ]);
 

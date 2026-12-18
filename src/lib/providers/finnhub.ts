@@ -44,7 +44,7 @@ interface EarningsCalendarResponse {
 
 export const finnhubProvider: PriceProvider = {
   name: 'finnhub',
-  supports: (inst) => Boolean(inst.finnhubSymbol),
+  supports: (inst) => Boolean(inst.finnhubSymbol && process.env.FINNHUB_API_KEY),
   delaySeconds: 60,
   capabilities: ['quote', 'earnings'],
 

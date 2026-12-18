@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from 'next';
 import { Space_Grotesk } from 'next/font/google';
 import Link from 'next/link';
 import { BottomNav, HeaderNav, type NavItem } from '@/components/mobile-nav';
+import { QuoteRefresher } from '@/components/quote-refresher';
 import './globals.css';
 
 export const metadata: Metadata = {
@@ -78,6 +79,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           {children}
         </main>
         <BottomNav items={NAV} />
+        <QuoteRefresher />
       </body>
     </html>
   );

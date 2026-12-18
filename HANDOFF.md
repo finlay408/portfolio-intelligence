@@ -214,6 +214,20 @@ Two traps found while doing it:
   as a point estimate — on 800 observations it lands 34% from truth while beta
   is accurate to 1%.
 
+## Price freshness (changed 18 December 2026)
+
+- **GitHub does not honour `*/5` schedules.** The quote jobs ran two to four
+  times a day, so prices were hours old mid-session. `QuoteRefresher` (in the
+  layout) now calls `POST /api/quotes/refresh` on open and every minute while
+  the page is visible. The schedule is only a background top-up.
+- **Badges show the price's real age** (now minus its own timestamp), not the
+  provider's nominal delay, which used to read "15 min" on a four-hour-old price.
+- Only open positions, the watchlist and SPY are quoted. Today's FX rate is
+  refreshed too, until 22:00 UTC, when the end-of-day job takes over.
+- "Today" in pounds includes the currency move, for the portfolio and the S&P.
+- **The LSE's 15-minute delay cannot be removed at £0.** Real-time US needs
+  `FINNHUB_API_KEY` in the *Vercel* environment; it was only in GitHub Secrets.
+
 ## Trading 212 upload (added 4 September 2026)
 
 The owner asked to stop hand-loading exports. **Trades → Upload a broker

@@ -9,7 +9,8 @@
  * how old every quote is, and whether the scheduled jobs are still running.
  */
 import { Badge, Card, Empty, Table, Td, Th, Tr } from '@/components/ui/primitives';
-import { delayLabel, relativeTime } from '@/lib/format';
+import { LATE_QUOTE_SECONDS, relativeTime } from '@/lib/format';
+import { isLatestClose, isMarketOpen } from '@/lib/market-hours';
 import { getDataHealth } from '@/lib/portfolio';
 
 export const dynamic = 'force-dynamic';
@@ -24,16 +25,18 @@ const STATUS_TONE = {
 export default async function DataHealthPage() {
   const { events, jobs, quotes } = await getDataHealth();
 
-  const staleQuotes = quotes.filter(
-    (q) => Date.now() - q.asOf.getTime() > Math.max(q.delaySeconds, 900) * 1000 * 4,
-  );
+  const isLate = (q: (typeof quotes)[number]) =>
+    isMarketOpen(q.exchangeMic)
+      ? Date.now() - q.asOf.getTime() > LATE_QUOTE_SECONDS * 1000
+      : !isLatestClose(q.exchangeMic, q.asOf);
+  const staleQuotes = quotes.filter(isLate);
 
   return (
     <div className="space-y-3">
       <Card
         title="Quote freshness"
         subtitle={`${quotes.length} instruments · ${staleQuotes.length} older than expected`}
-        footnote="The delay column is what each provider actually guarantees, not an assumption. Alpaca's IEX feed is real-time; Yahoo's LSE data is 15-20 minutes behind."
+        footnote="Prices refresh every minute while the app is open, for open positions and the S&P 500 proxy. Yahoo's LSE data is 15-20 minutes behind at source."
       >
         {quotes.length === 0 ? (
           <Empty>No quotes stored. Run the quote refresh job.</Empty>
@@ -43,24 +46,21 @@ export default async function DataHealthPage() {
               <tr>
                 <Th>Instrument</Th>
                 <Th>Provider</Th>
-                <Th>Stated delay</Th>
-                <Th>Last update</Th>
+                <Th>Price time</Th>
                 <Th>Status</Th>
               </tr>
             </thead>
             <tbody>
               {quotes.map((q) => {
-                const ageSeconds = (Date.now() - q.asOf.getTime()) / 1000;
-                const stale = ageSeconds > Math.max(q.delaySeconds, 900) * 4;
+                const stale = isLate(q);
                 return (
                   <Tr key={q.instrumentId}>
                     <Td>{q.symbol}</Td>
                     <Td>{q.provider}</Td>
-                    <Td>{delayLabel(q.delaySeconds)}</Td>
                     <Td>{relativeTime(q.asOf)}</Td>
                     <Td>
                       {stale ? (
-                        <Badge tone="warn">stale — the refresh job may not be running</Badge>
+                        <Badge tone="warn">behind the market</Badge>
                       ) : (
                         <Badge tone="up">current</Badge>
                       )}

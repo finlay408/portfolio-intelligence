@@ -22,7 +22,8 @@ import type { RrgSeries } from '@/components/rrg-chart';
 import { SPX_GBP, windowRegression, type RiskPayload, type VarPayload } from '@/lib/analytics-types';
 import { RESIDUAL_KEY, rankContributors } from '@/lib/engine/attribution';
 import { parseWindow, performanceSeries, summariseWindow, windowSpec } from '@/lib/engine/windows';
-import { directionClass, money, percent, shortDate } from '@/lib/format';
+import { LATE_QUOTE_SECONDS, delayLabel, directionClass, money, percent, shortDate } from '@/lib/format';
+import { isUsVenue } from '@/lib/market-hours';
 import {
   getAnalytics,
   getAttribution,
@@ -67,9 +68,7 @@ export default async function OverviewPage({
   }));
 
   // The index's last session in pounds, to put today's move in context.
-  const gbpLevels = bench?.levels[bench.gbpLabel] ?? [];
-  const marketDay =
-    gbpLevels.length >= 2 ? gbpLevels.at(-1)!.level / gbpLevels.at(-2)!.level - 1 : null;
+  const marketDay = bench?.dayChangeGbp ?? null;
 
   const regression = windowRegression(risk?.payload, window, SPX_GBP);
   const effectiveN = overview.concentration.effectiveN;
@@ -119,7 +118,17 @@ export default async function OverviewPage({
   // ---- freshness ----
   const quoted = overview.holdings.filter((h) => h.quote);
   const stale = quoted.some((h) => h.quote!.isStale);
-  const delayed = quoted.some((h) => (h.quote!.delaySeconds ?? 0) > 0);
+  const trading = quoted.filter((h) => !h.quote!.isStale && !h.quote!.atClose);
+  // The newest price per market: one thinly traded line should not date them all.
+  const ages = (
+    [
+      ['US', trading.filter((h) => isUsVenue(h.exchangeMic))],
+      ['LSE', trading.filter((h) => !isUsVenue(h.exchangeMic))],
+    ] as const
+  )
+    .filter(([, rows]) => rows.length > 0)
+    .map(([label, rows]) => ({ label, age: Math.min(...rows.map((h) => h.quote!.delaySeconds ?? Infinity)) }));
+  const late = stale || ages.some((a) => a.age > LATE_QUOTE_SECONDS);
 
   return (
     <div className="font-display mx-auto max-w-5xl space-y-4 pb-4">
@@ -143,8 +152,12 @@ export default async function OverviewPage({
             href="/data-health"
             className="inline-flex items-center gap-1.5 rounded-full bg-surface px-2.5 py-1 text-[11px] text-ink-2"
           >
-            <span className={cn('h-1.5 w-1.5 rounded-full', stale ? 'bg-warn' : 'bg-up')} />
-            {stale ? 'Some closing prices' : delayed ? 'Live · LSE delayed' : 'Live'}
+            <span className={cn('h-1.5 w-1.5 rounded-full', late ? 'bg-warn' : 'bg-up')} />
+            {ages.length > 0
+              ? ages.map((a) => `${a.label} ${delayLabel(a.age)}`).join(' · ')
+              : stale
+                ? 'Some older closing prices'
+                : 'Closing prices'}
           </Link>
         </div>
         <Link href="/positions" className="block">
@@ -459,7 +472,7 @@ function HoldingRowView({ h }: { h: HoldingRow }) {
           delaySeconds={h.quote?.delaySeconds ?? null}
           provider={h.quote?.provider}
           asOf={h.quote?.asOf}
-          kind={h.quote?.isStale ? 'close' : 'quote'}
+          kind={h.quote?.isStale ? 'close' : h.quote?.atClose ? 'latest-close' : 'quote'}
         />
       </Td>
     </Tr>

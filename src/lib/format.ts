@@ -90,6 +90,9 @@ export function direction(value: Decimal | number | null | undefined): 'up' | 'd
 export const directionClass = (value: Decimal | number | null | undefined): string =>
   ({ up: 'text-up', down: 'text-down', flat: 'text-muted' })[direction(value)];
 
+/** Past this a quote in an open market is late. Free LSE data runs 15-20 minutes behind. */
+export const LATE_QUOTE_SECONDS = 30 * 60;
+
 /**
  * Data freshness. A number that is 20 minutes old, presented as live, is worse
  * than no number (§5), so this never rounds a delay down to "Live".
