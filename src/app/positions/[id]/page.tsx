@@ -24,6 +24,7 @@ import {
 import { ONE, ZERO, dec } from '@/lib/decimal';
 import { currency, directionClass, money, percent, quantity, shortDate } from '@/lib/format';
 import { getOverview } from '@/lib/portfolio';
+import { ExitWatchDetail } from '@/components/exit-watch';
 
 export const dynamic = 'force-dynamic';
 
@@ -77,6 +78,8 @@ export default async function PositionPage({ params }: { params: Promise<{ id: s
         </Badge>
         {position.isOpen ? <Badge tone="accent">open</Badge> : <Badge>closed</Badge>}
       </div>
+
+      {holding?.exitWatch && <ExitWatchDetail w={holding.exitWatch} quoteCurrency={instrument.quoteCurrency} />}
 
       <div className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-line bg-line sm:grid-cols-3 lg:grid-cols-6">
         {[

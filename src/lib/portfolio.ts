@@ -16,7 +16,7 @@
  * That is cheap — it is a walk over the trade list — and it is what guarantees
  * the displayed holdings can never drift from the trades behind them.
  */
-import { and, asc, desc, eq, gte, inArray, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, lte, sql } from 'drizzle-orm';
 import { db } from '@/db';
 import {
   accounts,
@@ -46,6 +46,7 @@ import {
 import { groupWeights, summariseWeights, type WeightRow } from './engine/concentration';
 import { loadFx, loadLatestPrices, loadLedger } from './engine/load';
 import { computePositions } from './engine/positions';
+import { EXIT_RULE, exitWatch, isSingleStock, type ExitWatch } from './engine/exit-watch';
 import { cashOn, toAttributionDays, type DailySnapshot } from './engine/snapshots';
 import { chainLink, dailyTwrSeries, maxDrawdown, type TwrPoint } from './engine/twr';
 import { portfolioMwr } from './engine/xirr';
@@ -85,6 +86,8 @@ export interface HoldingRow {
   decomposition: ReturnDecomposition | null;
   /** Set when the holding could not be stated in GBP, with the reason. */
   unvaluedReason: string | null;
+  /** Trailing-stop status for a watched single stock; null for everything else. */
+  exitWatch: ExitWatch | null;
 }
 
 export interface OverviewData {
@@ -184,6 +187,7 @@ export async function getOverview(accountId?: number): Promise<OverviewData> {
   const marketValueGbp = holdings.reduce<Decimal>((a, h) => a.plus(h.marketValueGbp), ZERO);
   for (const h of holdings) h.weight = divOrZero(h.marketValueGbp, marketValueGbp);
   holdings.sort((a, b) => b.marketValueGbp.comparedTo(a.marketValueGbp));
+  await attachExitWatch(holdings, ledger, asOf);
 
   const costBasisGbp = holdings.reduce<Decimal>((a, h) => a.plus(h.position.costBasisGbp), ZERO);
   const cashGbp = cashOn(ledger.trades, ledger.cashFlows, asOf, accountId);
@@ -395,7 +399,64 @@ function toHoldingRow(
       : quote === null
         ? 'no price history'
         : `no ${inst.quoteCurrency}/GBP rate`,
+    exitWatch: null,
   };
+}
+
+/**
+ * Attach a trailing-stop status to each watched holding (see engine/exit-watch).
+ *
+ * Needs every close since each holding opened, which the overview otherwise
+ * avoids loading. Only the handful of watched single stocks are fetched, and
+ * only from their own start dates, so this stays a few hundred rows.
+ */
+async function attachExitWatch(
+  holdings: HoldingRow[],
+  ledger: Awaited<ReturnType<typeof loadLedger>>,
+  asOf: IsoDate,
+): Promise<void> {
+  const watched = holdings.filter(
+    (h) =>
+      h.position.openedOn !== null &&
+      h.unvaluedReason === null &&
+      isSingleStock(h.assetClass, h.sector) &&
+      h.marketValueGbp.greaterThanOrEqualTo(EXIT_RULE.minValueGbp),
+  );
+  if (watched.length === 0) return;
+
+  const from = watched.map((h) => h.position.openedOn!).sort()[0]!;
+  const rows = await db
+    .select({ instrumentId: pricesDaily.instrumentId, date: pricesDaily.priceDate, close: pricesDaily.close })
+    .from(pricesDaily)
+    .where(
+      and(
+        inArray(
+          pricesDaily.instrumentId,
+          watched.map((h) => h.position.instrumentId),
+        ),
+        gte(pricesDaily.priceDate, from),
+        lte(pricesDaily.priceDate, asOf),
+      ),
+    );
+
+  const closesById = new Map<number, Array<{ date: IsoDate; close: Decimal }>>();
+  for (const r of rows) {
+    const list = closesById.get(r.instrumentId) ?? [];
+    list.push({ date: r.date, close: dec(r.close) });
+    closesById.set(r.instrumentId, list);
+  }
+
+  for (const h of watched) {
+    const id = h.position.instrumentId;
+    h.exitWatch = exitWatch({
+      since: h.position.openedOn!,
+      closes: closesById.get(id) ?? [],
+      splits: ledger.corporateActions.filter((a) => a.instrumentId === id),
+      // A stale close is not a live price; the latest stored close covers it.
+      livePrice: h.quote && !h.quote.isStale ? h.quote.price : null,
+      avgUnitCost: h.position.currency === h.quoteCurrency ? h.position.avgUnitCostLocal : null,
+    });
+  }
 }
 
 /** How far a currency moved against the pound on the day of a quote; 1 when unknown. */

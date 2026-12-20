@@ -17,6 +17,8 @@ import { Badge, Empty, FreshnessBadge, Note, Table, Td, Th, Tr, WeightBar, cn } 
 import { Contributors } from '@/components/contributors';
 import { JumpLinks, MacroCard, RaceCard, Section, Tile, VersusBar } from '@/components/scoreboard';
 import { WindowPicker } from '@/components/window-picker';
+import { ExitWatchList, exitRuleShort } from '@/components/exit-watch';
+import { EXIT_STATUS_ORDER } from '@/lib/engine/exit-watch';
 import { MACRO_HEADLINE, QUADRANTS, quadrantMoves } from '@/lib/market-views';
 import type { RrgSeries } from '@/components/rrg-chart';
 import { SPX_GBP, windowRegression, type RiskPayload, type VarPayload } from '@/lib/analytics-types';
@@ -130,6 +132,22 @@ export default async function OverviewPage({
     .map(([label, rows]) => ({ label, age: Math.min(...rows.map((h) => h.quote!.delaySeconds ?? Infinity)) }));
   const late = stale || ages.some((a) => a.age > LATE_QUOTE_SECONDS);
 
+  // ---- exit watch ----
+  const exitRows = overview.holdings
+    .filter((h) => h.exitWatch)
+    .map((h) => ({
+      instrumentId: h.position.instrumentId,
+      symbol: h.symbol,
+      quoteCurrency: h.quoteCurrency,
+      watch: h.exitWatch!,
+    }))
+    .sort(
+      (a, b) =>
+        EXIT_STATUS_ORDER[a.watch.status] - EXIT_STATUS_ORDER[b.watch.status] ||
+        a.watch.aboveLine.comparedTo(b.watch.aboveLine),
+    );
+  const exitAlerts = exitRows.filter((r) => r.watch.status !== 'clear').length;
+
   return (
     <div className="font-display mx-auto max-w-5xl space-y-4 pb-4">
       {overview.needsRecompute && (
@@ -242,6 +260,13 @@ export default async function OverviewPage({
           <Badge tone="warn">{pending.length} corporate action(s) awaiting confirmation</Badge>
         </Link>
       )}
+      {exitAlerts > 0 && (
+        <Link href="#exits" className="block">
+          <Badge tone="warn">
+            Exit watch: {exitRows.filter((r) => r.watch.status !== 'clear').map((r) => r.symbol).join(', ')}
+          </Badge>
+        </Link>
+      )}
 
       {/* ---- jump links ---- */}
       <JumpLinks
@@ -250,6 +275,7 @@ export default async function OverviewPage({
           ['#moves', 'What moved'],
           ['#rotation', 'Rotation'],
           ['#macro', 'Macro'],
+          ...(exitRows.length > 0 ? ([['#exits', 'Exit watch']] as Array<[string, string]>) : []),
           ['#holdings', 'Holdings'],
         ]}
       />
@@ -358,6 +384,17 @@ export default async function OverviewPage({
           </div>
         </Section>
       </div>
+
+      {/* ---- exit watch: trailing stops on single stocks ---- */}
+      {exitRows.length > 0 && (
+        <Section
+          id="exits"
+          title="Exit watch"
+          meta={`${exitAlerts > 0 ? `${exitAlerts} to look at · ` : ''}${exitRuleShort}`}
+        >
+          <ExitWatchList rows={exitRows} />
+        </Section>
+      )}
 
       {/* ---- holdings ---- */}
       <Section
